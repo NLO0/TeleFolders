@@ -1,0 +1,40 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Core tests
+        run: dotnet run --project tests/TeleFolders.Tests -c Release
+
+      - name: Publish (win-x64, self-contained)
+        run: dotnet publish src/TeleFolders.App/TeleFolders.App.csproj -c Release -r win-x64 --self-contained true -o publish
+
+      - name: Check tdjson.dll is in the output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path publish/tdjson.dll)) {
+            Get-ChildItem publish -Recurse -Filter *tdjson* | Select-Object FullName
+            throw "tdjson.dll was not copied to the publish folder"
+          }
+          Copy-Item api.json.example publish/api.json.example
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TeleFolders-win-x64
+          path: publish/
+          retention-days: 14
