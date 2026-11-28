@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>TeleFolders</AssemblyName>
+    <RootNamespace>TeleFolders.Wpf</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TeleFolders.Core\TeleFolders.Core.csproj" />
+    <!-- Prebuilt TDLib (tdjson.dll) for Windows x64. -->
+    <PackageReference Include="tdlib.native.win-x64" Version="1.8.69" />
+  </ItemGroup>
+
+</Project>

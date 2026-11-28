@@ -1,0 +1,34 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TeleFolders.Core", "src\TeleFolders.Core\TeleFolders.Core.csproj", "{7FDBB371-7C31-5989-A84B-4964C30071C3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TeleFolders.App", "src\TeleFolders.App\TeleFolders.App.csproj", "{6C5BBCAC-487C-537B-A325-88161D9675C1}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TeleFolders.Tests", "tests\TeleFolders.Tests\TeleFolders.Tests.csproj", "{3669B736-06EE-5A6E-BEDB-AECE9F4D93E2}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{7FDBB371-7C31-5989-A84B-4964C30071C3}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7FDBB371-7C31-5989-A84B-4964C30071C3}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7FDBB371-7C31-5989-A84B-4964C30071C3}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7FDBB371-7C31-5989-A84B-4964C30071C3}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6C5BBCAC-487C-537B-A325-88161D9675C1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6C5BBCAC-487C-537B-A325-88161D9675C1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6C5BBCAC-487C-537B-A325-88161D9675C1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6C5BBCAC-487C-537B-A325-88161D9675C1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3669B736-06EE-5A6E-BEDB-AECE9F4D93E2}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3669B736-06EE-5A6E-BEDB-AECE9F4D93E2}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3669B736-06EE-5A6E-BEDB-AECE9F4D93E2}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3669B736-06EE-5A6E-BEDB-AECE9F4D93E2}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
