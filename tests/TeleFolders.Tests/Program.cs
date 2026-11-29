@@ -55,8 +55,8 @@ Check(store.Query(work, ChatTab.Channels).Select(c => c.Id).SequenceEqual(new lo
 Check(store.Query(work, ChatTab.Groups).Select(c => c.Id).SequenceEqual(new long[] { 14 }), "folder ∩ Groups (supergroup, not channel)");
 Check(store.Query(main, ChatTab.Groups).Select(c => c.Id).OrderBy(x => x).SequenceEqual(new long[] { 12, 14 }), "main ∩ Groups");
 Check(store.Query(work, ChatTab.New).Select(c => c.Id).SequenceEqual(new long[] { 10, 13 }), "folder ∩ New (unread)");
-Check(store.UnreadChats(main) == 3, "unread chats in main (muted excluded? chat14 has 0 unread)");
-Check(store.UnreadChats(work, ChatTab.Personal) == 1, "folder badge respects tab");
+Check(store.Unread(main).Chats == 3 && store.Unread(main).AnyUnmuted, "unread chats in main");
+Check(store.Unread(work, ChatTab.Personal).Chats == 1, "folder badge respects tab");
 
 // updates
 store.Apply(J("""{"@type":"updateChatReadInbox","chat_id":"10","last_read_inbox_message_id":"100","unread_count":0}"""));
@@ -73,6 +73,52 @@ Check(store.Query(work, ChatTab.New).Any(c => c.Id == 11), "marked-as-unread cou
 // message parsing
 var msg = store.ParseMessage(J("""{"id":"5","chat_id":"12","date":1700000000,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageSticker","sticker":{"emoji":"😀"}}}"""));
 Check(msg.Sender == "Ivan P" && msg.Text == "[Стикер] 😀" && !msg.IsOutgoing, "message parsing");
+
+
+// ---- avatars, indicators, status, typing ------------------------------------------------
+store.Apply(J("""{"@type":"updateUser","user":{"id":3,"first_name":"Anna","last_name":"","type":{"@type":"userTypeRegular"},"status":{"@type":"userStatusOnline","expires":4102444800}}}"""));
+store.Apply(J("""{"@type":"updateNewChat","chat":{"id":"20","title":"Anna","type":{"@type":"chatTypePrivate","user_id":3},"photo":{"small":{"id":77,"local":{"is_downloading_completed":true,"path":"C:\\a.jpg"}}},"unread_count":0,"last_read_outbox_message_id":"10","notification_settings":{"mute_for":0},"last_message":{"id":"10","date":1700000000,"is_outgoing":true,"sender_id":{"@type":"messageSenderUser","user_id":99},"content":{"@type":"messageText","text":{"text":"hello"}}},"positions":[{"list":{"@type":"chatListMain"},"order":"2000","is_pinned":true}]}}"""));
+var anna = store.GetSnapshot(20)!;
+Check(anna.PhotoFileId == 77 && store.TryGetFile(77, out var annaPath) && annaPath == "C:\\a.jpg", "chat photo file id and path");
+Check(anna.Prefix == "Вы: " && anna.LastOutgoing && anna.LastRead && anna.Online, "outgoing prefix, read tick and online dot");
+store.Apply(J("""{"@type":"updateChatReadOutbox","chat_id":"20","last_read_outbox_message_id":"5"}"""));
+Check(!store.GetSnapshot(20)!.LastRead, "outbox read marker moves back -> not read");
+Check(store.Subtitle(20) == "в сети", "subtitle: online");
+store.Apply(J("""{"@type":"updateUserStatus","user_id":"3","status":{"@type":"userStatusRecently"}}"""));
+Check(store.Subtitle(20) == "был(а) недавно" && !store.GetSnapshot(20)!.Online, "subtitle: recently");
+store.Apply(J("""{"@type":"updateChatAction","chat_id":"20","sender_id":{"@type":"messageSenderUser","user_id":"3"},"action":{"@type":"chatActionTyping"}}"""));
+Check(store.Subtitle(20) == "печатает…" && store.GetSnapshot(20)!.Action == "печатает…", "typing shows in subtitle and snapshot");
+store.Apply(J("""{"@type":"updateChatAction","chat_id":"20","sender_id":{"@type":"messageSenderUser","user_id":"3"},"action":{"@type":"chatActionCancel"}}"""));
+Check(store.GetSnapshot(20)!.Action == "", "typing cancelled");
+Check(store.Subtitle(11) == "бот", "bot subtitle");
+store.Apply(J("""{"@type":"updateSupergroup","supergroup":{"id":10,"member_count":1234}}"""));
+Check(store.Subtitle(14) == "1234 участника" || store.Subtitle(14) == "1234 участников" , "group members count");
+store.Apply(J("""{"@type":"updateChatPhoto","chat_id":"20","photo":null}"""));
+Check(store.GetSnapshot(20)!.PhotoFileId == 0, "photo removed");
+
+// group prefix with sender first name
+store.Apply(J("""{"@type":"updateChatLastMessage","chat_id":"14","last_message":{"id":"300","date":1700000900,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageText","text":{"text":"yo"}}},"positions":[{"list":{"@type":"chatListMain"},"order":"500","is_pinned":false}]}"""));
+Check(store.GetSnapshot(14)!.Prefix == "Ivan: ", "group last message prefix");
+
+// unread summary: muted-only unread
+store.Apply(J("""{"@type":"updateChatReadInbox","chat_id":"12","last_read_inbox_message_id":"1","unread_count":0}"""));
+store.Apply(J("""{"@type":"updateChatReadInbox","chat_id":"10","last_read_inbox_message_id":"1","unread_count":0}"""));
+store.Apply(J("""{"@type":"updateChatIsMarkedAsUnread","chat_id":"11","is_marked_as_unread":false}"""));
+store.Apply(J("""{"@type":"updateChatReadInbox","chat_id":"13","last_read_inbox_message_id":"1","unread_count":0}"""));
+store.Apply(J("""{"@type":"updateChatReadInbox","chat_id":"14","last_read_inbox_message_id":"1","unread_count":4}"""));
+var mutedOnly = store.Unread(main);
+Check(mutedOnly.Chats >= 1 && !mutedOnly.AnyUnmuted, "muted-only unread counted but flagged as muted");
+
+// ---- message parsing: reply, forward, photo, edit -------------------------------------------
+var rich = store.ParseMessage(J("""{"id":"8","chat_id":"20","date":1700000000,"is_outgoing":true,"edit_date":1700000100,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"reply_to":{"@type":"messageReplyToMessage","chat_id":"20","message_id":"5"},"forward_info":{"origin":{"@type":"messageOriginHiddenUser","sender_name":"Bob"}},"content":{"@type":"messagePhoto","caption":{"text":"pic"},"photo":{"sizes":[{"width":90,"height":60,"photo":{"id":1}},{"width":800,"height":533,"photo":{"id":2}},{"width":2000,"height":1333,"photo":{"id":3}}]}}}"""));
+Check(rich.ReplyToId == 5 && rich.Forward == "Переслано от Bob" && rich.Edited && !rich.IsText, "reply/forward/edited/not text");
+Check(rich.PhotoFileId == 2 && rich.PhotoWidth == 800 && rich.Text == "pic", "photo size pick (<=1000px) and caption body");
+
+// ---- notifications ---------------------------------------------------------------------------
+var notes = NotificationParser.Parse(J("""{"@type":"updateNotificationGroup","notification_group_id":1,"chat_id":"14","added_notifications":[{"id":1,"is_silent":false,"type":{"@type":"notificationTypeNewMessage","message":{"id":"301","chat_id":"14","date":1700001000,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageText","text":{"text":"ping"}}}}},{"id":2,"is_silent":true,"type":{"@type":"notificationTypeNewMessage","message":{"id":"302","chat_id":"14","date":1700001001,"is_outgoing":false,"content":{"@type":"messageText","text":{"text":"quiet"}}}}}]}"""), store);
+Check(notes.Count == 1 && notes[0].Title == "Dev chat" && notes[0].Body == "Ivan P: ping", "notification: group message, silent skipped");
+var push = NotificationParser.Parse(J("""{"@type":"updateNotificationGroup","chat_id":"20","added_notifications":[{"id":3,"is_silent":false,"type":{"@type":"notificationTypeNewPushMessage","message_id":"9","sender_name":"Anna","is_outgoing":false,"content":{"@type":"pushMessageContentPhoto","caption":"look"}}}]}"""), store);
+Check(push.Count == 1 && push[0].Body == "[Фото] look", "notification: push photo");
 
 // mark read
 var calls = new List<string>();

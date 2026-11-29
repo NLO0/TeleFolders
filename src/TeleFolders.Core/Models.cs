@@ -52,7 +52,13 @@ public sealed record ChatSnapshot(
     bool MarkedUnread,
     bool Muted,
     long LastMessageId,
-    bool Pinned)
+    bool Pinned,
+    int PhotoFileId = 0,
+    string Prefix = "",
+    bool LastOutgoing = false,
+    bool LastRead = false,
+    bool Online = false,
+    string Action = "")
 {
     public bool IsUnread => Unread > 0 || Mentions > 0 || MarkedUnread;
     public int Badge => Unread > 0 ? Unread : Mentions;
@@ -64,7 +70,23 @@ public sealed record MessageItem(
     long Date,
     bool IsOutgoing,
     string Sender,
-    string Text);
+    string Text,
+    long ReplyToId = 0,
+    string Forward = "",
+    bool Edited = false,
+    int PhotoFileId = 0,
+    int PhotoWidth = 0,
+    int PhotoHeight = 0,
+    long SenderId = 0,
+    bool IsText = true);
+
+public sealed record UnreadSummary(int Chats, bool AnyUnmuted);
+
+public sealed record SearchMessageHit(ChatSnapshot Chat, MessageItem Message);
+
+public sealed record SearchResults(List<ChatSnapshot> Chats, List<SearchMessageHit> Messages);
+
+public sealed record NotificationItem(long ChatId, string Title, string Body);
 
 public static class ChatTabs
 {

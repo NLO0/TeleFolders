@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -15,13 +14,15 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<TabRow> _tabs = new();
     private readonly ObservableCollection<ChatRow> _chats = new();
     private readonly ObservableCollection<MessageRow> _messages = new();
+    private readonly ObservableCollection<SearchRow> _results = new();
+    private readonly HeaderInfo _header = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(120) };
+    private readonly Notifier _notifier = new();
 
     private TdSession? _session;
     private AuthState _auth = AuthState.Starting;
     private ChatListKey _list = ChatListKey.Main;
     private ChatTab _tab = ChatTab.All;
-    private long _openChatId;
     private bool _suppress;
 
     public MainWindow()
@@ -36,6 +37,8 @@ public partial class MainWindow : Window
         TabList.ItemsSource = _tabs;
         ChatList.ItemsSource = _chats;
         MessageList.ItemsSource = _messages;
+        SearchList.ItemsSource = _results;
+        HeaderPanel.DataContext = _header;
 
         NamesToggle.IsChecked = _settings.ShowFolderNames;
         _tab = (ChatTab)Math.Clamp(_settings.SelectedTab, 0, _tabs.Count - 1);
@@ -46,12 +49,36 @@ public partial class MainWindow : Window
             _timer.Stop();
             RefreshAll();
         };
+        MessageList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(MessageList_ScrollChanged));
+
         Loaded += OnLoaded;
+        Activated += (_, _) => SetOnline(true);
+        Deactivated += (_, _) => SetOnline(false);
+        _notifier.TrayClicked += ShowWindow;
+        _notifier.NotificationClicked += chatId =>
+        {
+            ShowWindow();
+            _ = OpenChatAsync(chatId);
+        };
         Closing += (_, _) =>
         {
             _settings.Save();
+            _notifier.Dispose();
             _session?.Dispose();
         };
+    }
+
+    private void ShowWindow()
+    {
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Show();
+        Activate();
+    }
+
+    private void SetOnline(bool online)
+    {
+        if (_session is null || _auth != AuthState.Ready) return;
+        _ = _session.SetOnlineAsync(online).ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
     }
 
     // ---- startup / login -----------------------------------------------------------------
@@ -68,6 +95,7 @@ public partial class MainWindow : Window
         }
 
         _session = new TdSession(api, AppSettings.DataDir);
+        Media.Session = _session;
         _session.AuthChanged += (state, hint) => Dispatcher.InvokeAsync(() => OnAuth(state, hint));
         _session.Store.Changed += Schedule;
         _session.Store.FoldersChanged += _ => Schedule();
@@ -93,6 +121,7 @@ public partial class MainWindow : Window
                 break;
             case AuthState.Ready:
                 LoginPanel.Visibility = Visibility.Collapsed;
+                SetOnline(IsActive);
                 RefreshAll();
                 break;
             case AuthState.Error:
@@ -161,8 +190,7 @@ public partial class MainWindow : Window
         try
         {
             SyncFolders(store);
-
-            foreach (var t in _tabs) t.SetBadge(store.UnreadChats(_list, t.Tab));
+            foreach (var t in _tabs) t.SetBadge(store.Unread(_list, t.Tab));
 
             SyncChats(store.Query(_list, _tab));
             var open = _chats.FirstOrDefault(c => c.Id == _openChatId);
@@ -172,6 +200,7 @@ public partial class MainWindow : Window
         {
             _suppress = false;
         }
+        UpdateHeader();
     }
 
     private void SyncFolders(ChatStore store)
@@ -193,7 +222,7 @@ public partial class MainWindow : Window
         for (var i = 0; i < _folders.Count; i++)
         {
             _folders[i].Name = wanted[i].Name;
-            _folders[i].SetBadge(store.UnreadChats(_folders[i].Key, _tab));
+            _folders[i].SetBadge(store.Unread(_folders[i].Key, _tab));
         }
 
         if (!_folders.Any(r => r.Key == _list)) _list = ChatListKey.Main;
@@ -258,7 +287,7 @@ public partial class MainWindow : Window
     private async void ChatList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppress) return;
-        if (ChatList.SelectedItem is ChatRow row) await OpenChatAsync(row);
+        if (ChatList.SelectedItem is ChatRow row) await OpenChatAsync(row.Id);
     }
 
     private void SelectTab(int index)
@@ -266,32 +295,12 @@ public partial class MainWindow : Window
         if (index >= 0 && index < _tabs.Count) TabList.SelectedIndex = index;
     }
 
-    // ---- hotkeys and mouse -------------------------------------------------------------
-
-    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    private void SelectFolder(int index)
     {
-        if (Keyboard.Modifiers == ModifierKeys.Alt)
-        {
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
-            if (key >= Key.D1 && key <= Key.D6)
-            {
-                SelectTab(key - Key.D1);
-                e.Handled = true;
-            }
-            else if (key >= Key.NumPad1 && key <= Key.NumPad6)
-            {
-                SelectTab(key - Key.NumPad1);
-                e.Handled = true;
-            }
-            else if (key == Key.R && _session is not null && _auth == AuthState.Ready)
-            {
-                // Alt+R: everything currently shown (active folder ∩ active tab).
-                ReadChats(_session.Store.Query(_list, _tab));
-                e.Handled = true;
-            }
-        }
-        base.OnPreviewKeyDown(e);
+        if (index >= 0 && index < _folders.Count) FolderList.SelectedIndex = index;
     }
+
+    // ---- mouse: folders and tabs ---------------------------------------------------------
 
     private static T? RowAt<T>(ItemsControl list, object source) where T : class
     {
@@ -379,110 +388,5 @@ public partial class MainWindow : Window
     {
         if (_session is null) return;
         _ = ChatActions.MarkReadAsync(_session.Client, chats);
-    }
-
-    // ---- open chat, messages -------------------------------------------------------------
-
-    private async Task OpenChatAsync(ChatRow row)
-    {
-        if (_session is null || row.Id == _openChatId) return;
-
-        var previous = _openChatId;
-        var id = row.Id;
-        _openChatId = id;
-        _messages.Clear();
-        ChatTitle.Text = row.Title;
-        StatusText.Text = "";
-
-        try
-        {
-            if (previous != 0) _ = _session.CloseChatAsync(previous);
-            await _session.OpenChatAsync(id);
-            var history = await _session.GetHistoryAsync(id);
-            if (_openChatId != id) return;
-
-            foreach (var m in history) _messages.Add(new MessageRow(m));
-            ScrollToEnd();
-            await _session.ViewMessagesAsync(id, history.Where(m => !m.IsOutgoing).TakeLast(30).Select(m => m.Id));
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = ex.Message;
-        }
-    }
-
-    private void ScrollToEnd()
-    {
-        Dispatcher.InvokeAsync(() =>
-        {
-            if (_messages.Count > 0) MessageList.ScrollIntoView(_messages[^1]);
-        }, DispatcherPriority.Background);
-    }
-
-    private void OnUpdate(JsonElement u)
-    {
-        if (_session is null || _openChatId == 0) return;
-        switch (u.TdType())
-        {
-            case "updateNewMessage":
-                if (u.TryGet("message", out var m) && m.Long("chat_id") == _openChatId)
-                {
-                    _messages.Add(new MessageRow(_session.Store.ParseMessage(m)));
-                    ScrollToEnd();
-                    if (!m.Bool("is_outgoing") && IsActive)
-                        _ = _session.ViewMessagesAsync(_openChatId, new[] { m.Long("id") });
-                }
-                break;
-
-            case "updateMessageSendSucceeded":
-                if (u.TryGet("message", out var sent) && sent.Long("chat_id") == _openChatId)
-                {
-                    var oldId = u.Long("old_message_id");
-                    var row = _messages.FirstOrDefault(r => r.Id == oldId);
-                    if (row is not null) row.Update(_session.Store.ParseMessage(sent));
-                }
-                break;
-
-            case "updateDeleteMessages":
-                if (u.Long("chat_id") == _openChatId && u.Bool("is_permanent")
-                    && u.TryGet("message_ids", out var ids) && ids.ValueKind == JsonValueKind.Array)
-                {
-                    var gone = new HashSet<long>();
-                    foreach (var x in ids.EnumerateArray())
-                    {
-                        if (x.ValueKind == JsonValueKind.Number) gone.Add(x.GetInt64());
-                        else if (x.ValueKind == JsonValueKind.String && long.TryParse(x.GetString(), out var n)) gone.Add(n);
-                    }
-                    for (var i = _messages.Count - 1; i >= 0; i--)
-                        if (gone.Contains(_messages[i].Id)) _messages.RemoveAt(i);
-                }
-                break;
-        }
-    }
-
-    private async Task SendAsync()
-    {
-        var text = MessageInput.Text.Trim();
-        if (_session is null || _openChatId == 0 || text.Length == 0) return;
-        MessageInput.Clear();
-        try
-        {
-            await _session.SendTextAsync(_openChatId, text);
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = ex.Message;
-        }
-    }
-
-    private async void SendButton_Click(object sender, RoutedEventArgs e) => await SendAsync();
-
-    private async void MessageInput_PreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter && !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
-        {
-            e.Handled = true;
-            await SendAsync();
-        }
     }
 }

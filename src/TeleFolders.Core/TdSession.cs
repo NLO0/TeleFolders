@@ -190,19 +190,99 @@ public sealed class TdSession : IDisposable
         });
     }
 
-    public Task SendTextAsync(long chatId, string text) => Client.RequestAsync(new JsonObject
+    private static JsonObject? ReplyTo(long replyToMessageId) => replyToMessageId == 0
+        ? null
+        : new JsonObject { ["@type"] = "inputMessageReplyToMessage", ["message_id"] = replyToMessageId };
+
+    private static JsonObject Text(string text) => new()
     {
-        ["@type"] = "sendMessage",
+        ["@type"] = "formattedText",
+        ["text"] = text,
+    };
+
+    public Task SendTextAsync(long chatId, string text, long replyToMessageId = 0)
+    {
+        var req = new JsonObject
+        {
+            ["@type"] = "sendMessage",
+            ["chat_id"] = chatId,
+            ["input_message_content"] = new JsonObject
+            {
+                ["@type"] = "inputMessageText",
+                ["text"] = Text(text),
+            },
+        };
+        if (ReplyTo(replyToMessageId) is { } reply) req["reply_to"] = reply;
+        return Client.RequestAsync(req);
+    }
+
+    public Task SendFileAsync(long chatId, string path, bool asPhoto, string caption = "", long replyToMessageId = 0)
+    {
+        var file = new JsonObject { ["@type"] = "inputFileLocal", ["path"] = path };
+        var content = asPhoto
+            ? new JsonObject { ["@type"] = "inputMessagePhoto", ["photo"] = file, ["caption"] = Text(caption) }
+            : new JsonObject { ["@type"] = "inputMessageDocument", ["document"] = file, ["caption"] = Text(caption) };
+        var req = new JsonObject
+        {
+            ["@type"] = "sendMessage",
+            ["chat_id"] = chatId,
+            ["input_message_content"] = content,
+        };
+        if (ReplyTo(replyToMessageId) is { } reply) req["reply_to"] = reply;
+        return Client.RequestAsync(req);
+    }
+
+    public Task EditTextAsync(long chatId, long messageId, string text) => Client.RequestAsync(new JsonObject
+    {
+        ["@type"] = "editMessageText",
         ["chat_id"] = chatId,
+        ["message_id"] = messageId,
         ["input_message_content"] = new JsonObject
         {
             ["@type"] = "inputMessageText",
-            ["text"] = new JsonObject { ["@type"] = "formattedText", ["text"] = text },
+            ["text"] = Text(text),
         },
     });
 
-    /// <summary>Latest messages of a chat, oldest first.</summary>
-    public async Task<List<MessageItem>> GetHistoryAsync(long chatId, int limit = 50)
+    public Task DeleteMessageAsync(long chatId, long messageId) => Client.RequestAsync(new JsonObject
+    {
+        ["@type"] = "deleteMessages",
+        ["chat_id"] = chatId,
+        ["message_ids"] = new JsonArray { messageId },
+        ["revoke"] = true,
+    });
+
+    public Task SetOnlineAsync(bool online) => Client.RequestAsync(new JsonObject
+    {
+        ["@type"] = "setOption",
+        ["name"] = "online",
+        ["value"] = new JsonObject { ["@type"] = "optionValueBoolean", ["value"] = online },
+    });
+
+    public async Task<MessageItem?> GetMessageAsync(long chatId, long messageId)
+    {
+        try
+        {
+            var res = await Client.RequestAsync(new JsonObject
+            {
+                ["@type"] = "getMessage",
+                ["chat_id"] = chatId,
+                ["message_id"] = messageId,
+            });
+            return Store.ParseMessage(res);
+        }
+        catch (TdException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// A page of history, oldest first. fromMessageId = 0 means the latest messages;
+    /// otherwise messages older than it (or, with a negative offset, around it).
+    /// </summary>
+    public async Task<List<MessageItem>> GetHistoryAsync(
+        long chatId, long fromMessageId = 0, int offset = 0, int limit = 50)
     {
         var result = new List<MessageItem>();
         // The first getChatHistory call may return only a few locally cached messages.
@@ -212,19 +292,138 @@ public sealed class TdSession : IDisposable
             {
                 ["@type"] = "getChatHistory",
                 ["chat_id"] = chatId,
-                ["from_message_id"] = 0,
-                ["offset"] = 0,
+                ["from_message_id"] = fromMessageId,
+                ["offset"] = offset,
                 ["limit"] = limit,
                 ["only_local"] = false,
             });
             result.Clear();
             if (res.TryGet("messages", out var arr) && arr.ValueKind == JsonValueKind.Array)
                 foreach (var m in arr.EnumerateArray()) result.Add(Store.ParseMessage(m));
-            if (result.Count >= 20) break;
+            if (fromMessageId != 0 || result.Count >= 20 || result.Count == 0 && attempt == 2) break;
             await Task.Delay(300);
         }
         result.Reverse();
         return result;
+    }
+
+    // ---- files ---------------------------------------------------------------------------
+
+    private readonly Dictionary<int, Task<string?>> _downloads = new();
+
+    /// <summary>Local path of a file, downloading it first when needed (null if unavailable).</summary>
+    public Task<string?> GetFileAsync(int fileId)
+    {
+        if (fileId == 0) return Task.FromResult<string?>(null);
+        if (Store.TryGetFile(fileId, out var cached) && File.Exists(cached))
+            return Task.FromResult<string?>(cached);
+        lock (_downloads)
+        {
+            if (_downloads.TryGetValue(fileId, out var running)) return running;
+            var task = DownloadAsync(fileId);
+            _downloads[fileId] = task;
+            return task;
+        }
+    }
+
+    private async Task<string?> DownloadAsync(int fileId)
+    {
+        try
+        {
+            await Task.Yield();
+            var file = await Client.RequestAsync(new JsonObject
+            {
+                ["@type"] = "downloadFile",
+                ["file_id"] = fileId,
+                ["priority"] = 16,
+                ["offset"] = 0,
+                ["limit"] = 0,
+                ["synchronous"] = true,
+            });
+            Store.RememberFile(file);
+            return Store.TryGetFile(fileId, out var path) ? path : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        finally
+        {
+            lock (_downloads) _downloads.Remove(fileId);
+        }
+    }
+
+    // ---- search --------------------------------------------------------------------------
+
+    public async Task<SearchResults> SearchAsync(string query, CancellationToken ct)
+    {
+        var ids = new List<long>();
+        foreach (var type in new[] { "searchChats", "searchChatsOnServer" })
+        {
+            try
+            {
+                var res = await Client.RequestAsync(new JsonObject
+                {
+                    ["@type"] = type,
+                    ["query"] = query,
+                    ["limit"] = 30,
+                }, ct);
+                if (res.TryGet("chat_ids", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                    foreach (var x in arr.EnumerateArray())
+                    {
+                        var id = x.AsLong();
+                        if (id != 0 && !ids.Contains(id)) ids.Add(id);
+                    }
+            }
+            catch (TdException) { }
+        }
+        await EnsureChatsAsync(ids, ct);
+
+        var chats = new List<ChatSnapshot>();
+        foreach (var id in ids)
+            if (Store.GetSnapshot(id) is { } snap) chats.Add(snap);
+
+        var messages = new List<SearchMessageHit>();
+        try
+        {
+            var res = await Client.RequestAsync(new JsonObject
+            {
+                ["@type"] = "searchMessages",
+                ["chat_list"] = new JsonObject { ["@type"] = "chatListMain" },
+                ["query"] = query,
+                ["offset"] = "",
+                ["limit"] = 30,
+                ["min_date"] = 0,
+                ["max_date"] = 0,
+            }, ct);
+            if (res.TryGet("messages", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                var found = arr.EnumerateArray().ToList();
+                await EnsureChatsAsync(found.Select(m => m.Long("chat_id")).Distinct().ToList(), ct);
+                foreach (var m in found)
+                {
+                    var item = Store.ParseMessage(m);
+                    if (Store.GetSnapshot(item.ChatId) is { } chat) messages.Add(new SearchMessageHit(chat, item));
+                }
+            }
+        }
+        catch (TdException) { }
+
+        return new SearchResults(chats, messages);
+    }
+
+    private async Task EnsureChatsAsync(IEnumerable<long> ids, CancellationToken ct)
+    {
+        foreach (var id in ids)
+        {
+            if (id == 0 || Store.HasChat(id)) continue;
+            try
+            {
+                var chat = await Client.RequestAsync(new JsonObject { ["@type"] = "getChat", ["chat_id"] = id }, ct);
+                Store.AddChat(chat);
+            }
+            catch (TdException) { }
+        }
     }
 
     public void Dispose() => Client.Dispose();

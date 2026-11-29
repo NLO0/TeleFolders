@@ -29,6 +29,12 @@ public static class JsonExt
         return def;
     }
 
+    /// <summary>Reads a JSON value that is either a number or a numeric string.</summary>
+    public static long AsLong(this JsonElement v) =>
+        v.ValueKind == JsonValueKind.Number ? (v.TryGetInt64(out var n) ? n : (long)v.GetDouble())
+        : v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out var s) ? s
+        : 0;
+
     public static int Int(this JsonElement e, string name, int def = 0) =>
         (int)Math.Clamp(e.Long(name, def), int.MinValue, int.MaxValue);
 
