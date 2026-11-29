@@ -28,6 +28,7 @@ public sealed class ChatStore
         public int Mentions;
         public bool MarkedUnread;
         public bool Muted;
+        public string NotifJson = "";
         public Dictionary<ChatListKey, (long Order, bool Pinned)> Positions = new();
         public Dictionary<long, (string Label, long Until)> Actions = new();
     }
@@ -37,6 +38,7 @@ public sealed class ChatStore
         public string Name = "";
         public string FirstName = "";
         public bool IsBot;
+        public int PhotoFileId;
         public string Status = "";
         public long Time; // expires (online) or was_online (offline)
     }
@@ -51,8 +53,8 @@ public sealed class ChatStore
     private readonly Dictionary<int, string> _files = new();
     private List<FolderInfo> _folders = new()
     {
-        new FolderInfo(ChatListKey.Main, "Все чаты"),
-        new FolderInfo(ChatListKey.Archive, "Архив"),
+        new FolderInfo(ChatListKey.Main, "Все чаты", "All"),
+        new FolderInfo(ChatListKey.Archive, "Архив", "Archive"),
     };
 
     /// <summary>Raised (on the receiver thread) after any change that may affect lists.</summary>
@@ -141,6 +143,7 @@ public sealed class ChatStore
                     if (_chats.TryGetValue(u.Long("chat_id"), out var c8) && u.TryGet("notification_settings", out var ns))
                     {
                         c8.Muted = ns.Int("mute_for") > 0;
+                        c8.NotifJson = ns.GetRawText();
                         changed = true;
                     }
                     break;
@@ -310,36 +313,37 @@ public sealed class ChatStore
         }
     }
 
+    /// <summary>Notification settings of a chat as TDLib sent them (null if unknown).</summary>
+    public string? NotificationSettingsJson(long chatId)
+    {
+        lock (_gate) return _chats.TryGetValue(chatId, out var c) && c.NotifJson.Length > 0 ? c.NotifJson : null;
+    }
+
     public MessageItem ParseMessage(JsonElement m)
     {
         var sender = "";
         long senderId = 0;
+        var senderPhoto = 0;
         if (m.TryGet("sender_id", out var s))
         {
             if (s.TdType() == "messageSenderUser")
             {
                 senderId = s.Long("user_id");
                 sender = UserName(senderId);
+                lock (_gate) senderPhoto = _users.TryGetValue(senderId, out var su) ? su.PhotoFileId : 0;
             }
             else
             {
                 senderId = s.Long("chat_id");
                 sender = ChatTitle(senderId);
+                lock (_gate) senderPhoto = _chats.TryGetValue(senderId, out var sc) ? sc.PhotoFileId : 0;
             }
         }
 
-        var text = "";
-        var isText = true;
-        var photoFile = 0;
-        var photoW = 0;
-        var photoH = 0;
-        if (m.TryGet("content", out var content))
-        {
-            text = MessageText.Body(content);
-            isText = content.TdType() == "messageText";
-            if (content.TdType() == "messagePhoto" && content.TryGet("photo", out var photo))
-                (photoFile, photoW, photoH) = PickPhotoSize(photo);
-        }
+        var parsed = m.TryGet("content", out var content)
+            ? ContentParser.Parse(content, UserName, sender, RememberFileIfReady)
+            : ParsedContent.Empty;
+        var isText = m.TryGet("content", out var ct) && ct.TdType() == "messageText";
 
         long replyTo = 0;
         if (m.TryGet("reply_to", out var rt))
@@ -365,29 +369,50 @@ public sealed class ChatStore
             forward = from.Length > 0 ? "Переслано от " + from : "Пересланное сообщение";
         }
 
+        var views = 0;
+        List<ReactionInfo>? reactions = null;
+        if (m.TryGet("interaction_info", out var ii))
+        {
+            views = ii.Int("view_count");
+            reactions = ParseReactions(ii);
+        }
+
+        var viaBot = "";
+        var viaBotId = m.Long("via_bot_user_id");
+        if (viaBotId != 0) viaBot = UserName(viaBotId);
+
+        var media = parsed.Media;
+        var photo = media is { Kind: MediaKind.Photo } ? media : null;
+
         return new MessageItem(
             m.Long("id"), m.Long("chat_id"), m.Long("date"), m.Bool("is_outgoing"),
-            sender, text, replyTo, forward, m.Long("edit_date") > 0,
-            photoFile, photoW, photoH, senderId, isText);
+            sender, parsed.Text, replyTo, forward, m.Long("edit_date") > 0,
+            photo?.ThumbFileId ?? 0, photo?.Width ?? 0, photo?.Height ?? 0, senderId, isText,
+            parsed.Entities, media, parsed.Link, m.Long("media_album_id"), reactions, views,
+            m.Str("author_signature"), parsed.IsService, senderPhoto, m.Bool("is_channel_post"),
+            parsed.Preview, viaBot, m.Bool("is_pinned"));
     }
 
-    private static (int FileId, int Width, int Height) PickPhotoSize(JsonElement photo)
+    /// <summary>Reactions of a message from interaction_info (the shape differs between TDLib versions).</summary>
+    public static List<ReactionInfo>? ParseReactions(JsonElement interactionInfo)
     {
-        if (!photo.TryGet("sizes", out var sizes) || sizes.ValueKind != JsonValueKind.Array) return (0, 0, 0);
-        (int Id, int W, int H) best = (0, 0, 0);
-        foreach (var sz in sizes.EnumerateArray())
+        if (!interactionInfo.TryGet("reactions", out var r)) return null;
+        var arr = r;
+        if (r.ValueKind == JsonValueKind.Object && r.TryGet("reactions", out var inner)) arr = inner;
+        if (arr.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<ReactionInfo>();
+        foreach (var x in arr.EnumerateArray())
         {
-            if (!sz.TryGet("photo", out var f)) continue;
-            var w = sz.Int("width");
-            var cand = (f.Int("id"), w, sz.Int("height"));
-            // Largest size not wider than 1000px; otherwise the smallest available.
-            if (best.Id == 0
-                || (w <= 1000 && (best.W > 1000 || w > best.W))
-                || (w > 1000 && best.W > 1000 && w < best.W))
-                best = cand;
+            var emoji = "";
+            if (x.TryGet("type", out var t)) emoji = t.TdType() == "reactionTypeEmoji" ? t.Str("emoji") : "★";
+            else emoji = x.Str("reaction");
+            if (emoji.Length == 0) continue;
+            list.Add(new ReactionInfo(emoji, x.Int("total_count"), x.Bool("is_chosen")));
         }
-        return best;
+        return list;
     }
+
+    private void RememberFileIfReady(JsonElement file) => RememberFile(file);
 
     // ---- snapshots -----------------------------------------------------------------------
 
@@ -494,7 +519,11 @@ public sealed class ChatStore
         ci.Mentions = c.Int("unread_mention_count");
         ci.MarkedUnread = c.Bool("is_marked_as_unread");
         ci.ReadOutboxId = c.Long("last_read_outbox_message_id");
-        if (c.TryGet("notification_settings", out var ns)) ci.Muted = ns.Int("mute_for") > 0;
+        if (c.TryGet("notification_settings", out var ns))
+        {
+            ci.Muted = ns.Int("mute_for") > 0;
+            ci.NotifJson = ns.GetRawText();
+        }
         SetLastMessage(ci, c);
         SetPositions(ci, c);
     }
@@ -506,7 +535,7 @@ public sealed class ChatStore
         return small.Int("id");
     }
 
-    private static void SetLastMessage(ChatInfo ci, JsonElement parent)
+    private void SetLastMessage(ChatInfo ci, JsonElement parent)
     {
         if (parent.TryGet("last_message", out var lm))
         {
@@ -515,7 +544,11 @@ public sealed class ChatStore
             ci.LastOutgoing = lm.Bool("is_outgoing");
             ci.LastSenderUserId = lm.TryGet("sender_id", out var s) && s.TdType() == "messageSenderUser"
                 ? s.Long("user_id") : 0;
-            ci.Preview = lm.TryGet("content", out var content) ? MessageText.Describe(content) : "";
+            // Called with _gate held (updates) or from AddChat (also under the lock): read _users directly.
+            string Name(long id) => _users.TryGetValue(id, out var u) ? u.Name : "";
+            ci.Preview = lm.TryGet("content", out var content)
+                ? ContentParser.Preview(content, Name, Name(ci.LastSenderUserId))
+                : "";
         }
         else
         {
@@ -555,6 +588,11 @@ public sealed class ChatStore
             IsBot = u.TryGet("type", out var t) && t.TdType() == "userTypeBot",
         };
         if (u.TryGet("status", out var st)) ReadStatus(info, st);
+        if (u.TryGet("profile_photo", out var pp) && pp.TryGet("small", out var small))
+        {
+            RememberFile(small);
+            info.PhotoFileId = small.Int("id");
+        }
         _users[u.Long("id")] = info;
     }
 
@@ -577,12 +615,18 @@ public sealed class ChatStore
         if (u.TryGet("chat_folders", out var arr) && arr.ValueKind == JsonValueKind.Array)
         {
             foreach (var f in arr.EnumerateArray())
-                list.Add(new FolderInfo(ChatListKey.Folder(f.Int("id")), FolderName(f)));
+                list.Add(new FolderInfo(ChatListKey.Folder(f.Int("id")), FolderName(f), FolderIcon(f)));
         }
         var mainAt = Math.Clamp(u.Int("main_chat_list_position"), 0, list.Count);
-        list.Insert(mainAt, new FolderInfo(ChatListKey.Main, "Все чаты"));
-        list.Add(new FolderInfo(ChatListKey.Archive, "Архив"));
+        list.Insert(mainAt, new FolderInfo(ChatListKey.Main, "Все чаты", "All"));
+        list.Add(new FolderInfo(ChatListKey.Archive, "Архив", "Archive"));
         _folders = list;
+    }
+
+    private static string FolderIcon(JsonElement f)
+    {
+        if (!f.TryGet("icon", out var icon)) return "";
+        return icon.ValueKind == JsonValueKind.String ? icon.GetString() ?? "" : icon.Str("name");
     }
 
     private static string FolderName(JsonElement f)

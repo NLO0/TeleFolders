@@ -39,7 +39,8 @@ public enum ChatKind { Private, Bot, Group, Channel }
 /// <summary>Type tabs shown above the chat list. Order = Alt+1..Alt+6.</summary>
 public enum ChatTab { All, New, Personal, Groups, Channels, Bots }
 
-public sealed record FolderInfo(ChatListKey Key, string Name);
+/// <summary>A folder in the left panel. Icon is the TDLib chatFolderIcon name ("Work", "Bots", ...), may be empty.</summary>
+public sealed record FolderInfo(ChatListKey Key, string Name, string Icon = "");
 
 public sealed record ChatSnapshot(
     long Id,
@@ -64,6 +65,48 @@ public sealed record ChatSnapshot(
     public int Badge => Unread > 0 ? Unread : Mentions;
 }
 
+public enum MediaKind { None, Photo, Video, Animation, VideoNote, Document, Audio, Voice, Sticker, Location, Contact, Poll }
+
+/// <summary>
+/// A formatting entity of a message text. Type: bold, italic, underline, strike, spoiler, code, pre, quote,
+/// url, email, phone, mention, hashtag, command, textlink (Value = url), mentionname (Value = user id).
+/// Offsets are UTF-16 code units, as in TDLib.
+/// </summary>
+public sealed record TextEntity(int Offset, int Length, string Type, string Value = "");
+
+/// <summary>Attachment of a message (photo, video, file, voice, sticker, location, ...).</summary>
+public sealed record MediaInfo
+{
+    public MediaKind Kind { get; init; }
+    /// <summary>Main file: the biggest photo size, the video, the document, the voice note, the sticker.</summary>
+    public int FileId { get; init; }
+    /// <summary>Preview picture (the size shown in the chat for photos, the thumbnail for videos and files).</summary>
+    public int ThumbFileId { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public int Duration { get; init; }
+    public long Size { get; init; }
+    public string FileName { get; init; } = "";
+    public string MimeType { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string Performer { get; init; } = "";
+    public string Emoji { get; init; } = "";
+    /// <summary>Tiny JPEG (a few hundred bytes) used as a blurred placeholder.</summary>
+    public byte[]? Mini { get; init; }
+    /// <summary>Animated (.tgs) or video (.webm) sticker: only the static thumbnail can be shown.</summary>
+    public bool Animated { get; init; }
+    public double Lat { get; init; }
+    public double Lon { get; init; }
+    /// <summary>Second line for cards: address, phone number, poll options, ...</summary>
+    public string Subtitle { get; init; } = "";
+}
+
+public sealed record LinkPreview(
+    string Url, string Site, string Title, string Description,
+    int PhotoFileId = 0, int PhotoWidth = 0, int PhotoHeight = 0);
+
+public sealed record ReactionInfo(string Emoji, int Count, bool Chosen);
+
 public sealed record MessageItem(
     long Id,
     long ChatId,
@@ -78,7 +121,24 @@ public sealed record MessageItem(
     int PhotoWidth = 0,
     int PhotoHeight = 0,
     long SenderId = 0,
-    bool IsText = true);
+    bool IsText = true,
+    IReadOnlyList<TextEntity>? Entities = null,
+    MediaInfo? Media = null,
+    LinkPreview? Link = null,
+    long AlbumId = 0,
+    IReadOnlyList<ReactionInfo>? Reactions = null,
+    int Views = 0,
+    string Signature = "",
+    bool IsService = false,
+    int SenderPhotoFileId = 0,
+    bool IsChannelPost = false,
+    string Preview = "",
+    string ViaBot = "",
+    bool Pinned = false)
+{
+    public IReadOnlyList<TextEntity> EntityList => Entities ?? Array.Empty<TextEntity>();
+    public IReadOnlyList<ReactionInfo> ReactionList => Reactions ?? Array.Empty<ReactionInfo>();
+}
 
 public sealed record UnreadSummary(int Chats, bool AnyUnmuted);
 

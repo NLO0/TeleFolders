@@ -194,11 +194,12 @@ public sealed class TdSession : IDisposable
         ? null
         : new JsonObject { ["@type"] = "inputMessageReplyToMessage", ["message_id"] = replyToMessageId };
 
-    private static JsonObject Text(string text) => new()
+    /// <summary>Composer text with **bold**, __italic__, `code`, ... markers -> TDLib formattedText.</summary>
+    private static JsonObject Text(string text)
     {
-        ["@type"] = "formattedText",
-        ["text"] = text,
-    };
+        var (plain, entities) = TextMarkup.Parse(text);
+        return TextEntities.ToTd(plain, entities);
+    }
 
     public Task SendTextAsync(long chatId, string text, long replyToMessageId = 0)
     {
@@ -216,12 +217,32 @@ public sealed class TdSession : IDisposable
         return Client.RequestAsync(req);
     }
 
-    public Task SendFileAsync(long chatId, string path, bool asPhoto, string caption = "", long replyToMessageId = 0)
+    public static readonly HashSet<string> PhotoExtensions = new() { ".jpg", ".jpeg", ".png", ".bmp", ".webp" };
+    public static readonly HashSet<string> VideoExtensions = new() { ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm" };
+    public static readonly HashSet<string> AudioExtensions = new() { ".mp3", ".m4a", ".flac", ".ogg", ".oga", ".opus", ".wav" };
+
+    /// <summary>Sends a local file: images as photos, videos as videos, music as audio, the rest as documents.</summary>
+    public Task SendFileAsync(long chatId, string path, string caption = "", long replyToMessageId = 0,
+        bool asDocument = false)
     {
         var file = new JsonObject { ["@type"] = "inputFileLocal", ["path"] = path };
-        var content = asPhoto
-            ? new JsonObject { ["@type"] = "inputMessagePhoto", ["photo"] = file, ["caption"] = Text(caption) }
-            : new JsonObject { ["@type"] = "inputMessageDocument", ["document"] = file, ["caption"] = Text(caption) };
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        JsonObject content;
+        if (!asDocument && PhotoExtensions.Contains(ext))
+            content = new JsonObject { ["@type"] = "inputMessagePhoto", ["photo"] = file, ["caption"] = Text(caption) };
+        else if (!asDocument && VideoExtensions.Contains(ext))
+            content = new JsonObject
+            {
+                ["@type"] = "inputMessageVideo",
+                ["video"] = file,
+                ["supports_streaming"] = true,
+                ["caption"] = Text(caption),
+            };
+        else if (!asDocument && AudioExtensions.Contains(ext))
+            content = new JsonObject { ["@type"] = "inputMessageAudio", ["audio"] = file, ["caption"] = Text(caption) };
+        else
+            content = new JsonObject { ["@type"] = "inputMessageDocument", ["document"] = file, ["caption"] = Text(caption) };
+
         var req = new JsonObject
         {
             ["@type"] = "sendMessage",
@@ -230,6 +251,119 @@ public sealed class TdSession : IDisposable
         };
         if (ReplyTo(replyToMessageId) is { } reply) req["reply_to"] = reply;
         return Client.RequestAsync(req);
+    }
+
+    public Task ForwardMessagesAsync(long toChatId, long fromChatId, IEnumerable<long> messageIds)
+    {
+        var ids = new JsonArray();
+        foreach (var id in messageIds) ids.Add(id);
+        return Client.RequestAsync(new JsonObject
+        {
+            ["@type"] = "forwardMessages",
+            ["chat_id"] = toChatId,
+            ["from_chat_id"] = fromChatId,
+            ["message_ids"] = ids,
+            ["send_copy"] = false,
+            ["remove_caption"] = false,
+        });
+    }
+
+    public Task PinMessageAsync(long chatId, long messageId, bool pin) => Client.RequestAsync(pin
+        ? new JsonObject
+        {
+            ["@type"] = "pinChatMessage",
+            ["chat_id"] = chatId,
+            ["message_id"] = messageId,
+            ["disable_notification"] = false,
+            ["only_for_self"] = false,
+        }
+        : new JsonObject
+        {
+            ["@type"] = "unpinChatMessage",
+            ["chat_id"] = chatId,
+            ["message_id"] = messageId,
+        });
+
+    public async Task<string> GetMessageLinkAsync(long chatId, long messageId)
+    {
+        var res = await Client.RequestAsync(new JsonObject
+        {
+            ["@type"] = "getMessageLink",
+            ["chat_id"] = chatId,
+            ["message_id"] = messageId,
+            ["for_album"] = false,
+            ["in_message_thread"] = false,
+        });
+        return res.Str("link");
+    }
+
+    /// <summary>Marks a voice note / video note / other content as opened (like listening in the official client).</summary>
+    public Task OpenMessageContentAsync(long chatId, long messageId) => Client.RequestAsync(new JsonObject
+    {
+        ["@type"] = "openMessageContent",
+        ["chat_id"] = chatId,
+        ["message_id"] = messageId,
+    });
+
+    /// <summary>Adds or removes the user's reaction. Returns when TDLib has accepted it.</summary>
+    public Task SetReactionAsync(long chatId, long messageId, string emoji, bool add)
+    {
+        var type = new JsonObject { ["@type"] = "reactionTypeEmoji", ["emoji"] = emoji };
+        return Client.RequestAsync(add
+            ? new JsonObject
+            {
+                ["@type"] = "addMessageReaction",
+                ["chat_id"] = chatId,
+                ["message_id"] = messageId,
+                ["reaction_type"] = type,
+                ["is_big"] = false,
+                ["update_recent_reactions"] = true,
+            }
+            : new JsonObject
+            {
+                ["@type"] = "removeMessageReaction",
+                ["chat_id"] = chatId,
+                ["message_id"] = messageId,
+                ["reaction_type"] = type,
+            });
+    }
+
+    /// <summary>Finds a public chat by @username and returns its id (0 if there is none).</summary>
+    public async Task<long> FindPublicChatAsync(string username)
+    {
+        try
+        {
+            var chat = await Client.RequestAsync(new JsonObject
+            {
+                ["@type"] = "searchPublicChat",
+                ["username"] = username.TrimStart('@'),
+            });
+            Store.AddChat(chat);
+            return chat.Long("id");
+        }
+        catch (TdException)
+        {
+            return 0;
+        }
+    }
+
+    public async Task<long> OpenPrivateChatAsync(long userId)
+    {
+        try
+        {
+            var chat = await Client.RequestAsync(new JsonObject
+            {
+                ["@type"] = "createPrivateChat",
+                ["user_id"] = userId,
+                ["force"] = false,
+            });
+            Store.AddChat(chat);
+            return chat.Long("id");
+        }
+        catch (TdException)
+        {
+            return 0;
+        }
     }
 
     public Task EditTextAsync(long chatId, long messageId, string text) => Client.RequestAsync(new JsonObject

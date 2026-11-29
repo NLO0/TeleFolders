@@ -20,7 +20,7 @@ store.Apply(J("""{"@type":"updateUser","user":{"id":1,"first_name":"Ivan","last_
 store.Apply(J("""{"@type":"updateUser","user":{"id":2,"first_name":"Helper","last_name":"","type":{"@type":"userTypeBot"}}}"""));
 
 // folder 5 "Работа"
-store.Apply(J("""{"@type":"updateChatFolders","chat_folders":[{"@type":"chatFolderInfo","id":5,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Работа"},"animate_custom_emoji":false}}],"main_chat_list_position":0}"""));
+store.Apply(J("""{"@type":"updateChatFolders","chat_folders":[{"@type":"chatFolderInfo","id":5,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Работа"},"animate_custom_emoji":false},"icon":{"@type":"chatFolderIcon","name":"Work"}}],"main_chat_list_position":0}"""));
 
 string Chat(long id, string title, string type, int unread, string order, bool inFolder, long msgId = 100, int mute = 0)
 {
@@ -66,13 +66,13 @@ Check(store.Query(work, ChatTab.All).All(c => c.Id != 13), "position order 0 rem
 Check(store.Query(main, ChatTab.All).Any(c => c.Id == 13), "chat still in main list");
 store.Apply(J("""{"@type":"updateChatLastMessage","chat_id":"12","last_message":{"id":"150","date":1700000500,"content":{"@type":"messagePhoto","caption":{"text":"look"}}},"positions":[{"@type":"chatPosition","list":{"@type":"chatListMain"},"order":"1000","is_pinned":false}]}"""));
 var first = store.Query(main, ChatTab.All)[0];
-Check(first.Id == 12 && first.Preview == "[Фото] look" && first.LastMessageId == 150, "last message moves chat up and builds preview");
+Check(first.Id == 12 && first.Preview == "Фото, look" && first.LastMessageId == 150, "last message moves chat up and builds preview");
 store.Apply(J("""{"@type":"updateChatIsMarkedAsUnread","chat_id":"11","is_marked_as_unread":true}"""));
 Check(store.Query(work, ChatTab.New).Any(c => c.Id == 11), "marked-as-unread counts as New");
 
 // message parsing
 var msg = store.ParseMessage(J("""{"id":"5","chat_id":"12","date":1700000000,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageSticker","sticker":{"emoji":"😀"}}}"""));
-Check(msg.Sender == "Ivan P" && msg.Text == "[Стикер] 😀" && !msg.IsOutgoing, "message parsing");
+Check(msg.Sender == "Ivan P" && msg.Preview == "Стикер 😀" && msg.Media?.Kind == MediaKind.Sticker && !msg.IsOutgoing, "message parsing");
 
 
 // ---- avatars, indicators, status, typing ------------------------------------------------
@@ -114,11 +114,71 @@ var rich = store.ParseMessage(J("""{"id":"8","chat_id":"20","date":1700000000,"i
 Check(rich.ReplyToId == 5 && rich.Forward == "Переслано от Bob" && rich.Edited && !rich.IsText, "reply/forward/edited/not text");
 Check(rich.PhotoFileId == 2 && rich.PhotoWidth == 800 && rich.Text == "pic", "photo size pick (<=1000px) and caption body");
 
+
+// ---- folder icons ----------------------------------------------------------------------------
+Check(folders[1].Icon == "Work" && folders[0].Icon == "All" && folders[2].Icon == "Archive", "folder icon names");
+
+// ---- rich text: entities from TDLib ------------------------------------------------------------
+var richText = J("""{"text":"Hello bold link @user","entities":[{"offset":6,"length":4,"type":{"@type":"textEntityTypeBold"}},{"offset":11,"length":4,"type":{"@type":"textEntityTypeTextUrl","url":"https://a.b"}},{"offset":16,"length":5,"type":{"@type":"textEntityTypeMention"}},{"offset":0,"length":1,"type":{"@type":"textEntityTypeBankCardNumber"}}]}""");
+var ents = TextEntities.Parse(richText);
+Check(ents.Count == 3 && ents[0] == new TextEntity(6, 4, "bold") && ents[1].Type == "textlink" && ents[1].Value == "https://a.b" && ents[2].Type == "mention",
+    "entities parsed (unknown skipped)");
+
+// ---- rich text: composer markers -----------------------------------------------------------------
+var (plain1, e1) = TextMarkup.Parse("**bold** and __it__ and `code` and ~~s~~ and ||sp|| and <u>u</u>");
+Check(plain1 == "bold and it and code and s and sp and u", "markers: plain text");
+Check(e1.Select(e => e.Type + ":" + e.Offset + ":" + e.Length).SequenceEqual(new[]
+    { "bold:0:4", "italic:9:2", "code:16:4", "strike:25:1", "spoiler:31:2", "underline:38:1" }), "markers: entities and offsets");
+var (plain2, e2) = TextMarkup.Parse("**a __b__ c**");
+Check(plain2 == "a b c" && e2.Count == 2 && e2[0].Type == "bold" && e2[0].Length == 5 && e2[1].Type == "italic" && e2[1].Offset == 2, "markers: nesting");
+var (plain3, e3) = TextMarkup.Parse("snake__case__name and 2 * 3 ** 4 and a || b and `open");
+Check(e3.Count == 0 && plain3 == "snake__case__name and 2 * 3 ** 4 and a || b and `open", "markers: no false positives");
+var (plain4, e4) = TextMarkup.Parse("see [site](https://example.com) and [no](link)");
+Check(plain4 == "see site and [no](link)" && e4.Count == 1 && e4[0].Type == "textlink" && e4[0].Value == "https://example.com", "markers: link");
+var (plain5, e5) = TextMarkup.Parse("```\nline1\nline2\n```");
+Check(plain5 == "line1\nline2" && e5.Count == 1 && e5[0].Type == "pre", "markers: pre block");
+var back = TextMarkup.ToMarkers("bold it", new[] { new TextEntity(0, 4, "bold"), new TextEntity(5, 2, "italic"), new TextEntity(0, 7, "underline") });
+Check(back == "<u>**bold** __it__</u>", "entities -> markers");
+var (plain6, e6) = TextMarkup.Parse(back);
+Check(plain6 == "bold it" && e6.Count == 3, "markers round-trip");
+var td = TextEntities.ToTd(plain1, e1);
+Check(td["text"]!.ToString() == plain1 && td["entities"]!.AsArray().Count == 6, "formattedText for TDLib");
+
+// ---- media messages ----------------------------------------------------------------------------------
+var video = store.ParseMessage(J("""{"id":"30","chat_id":"20","date":1700000000,"is_outgoing":false,"media_album_id":"777","content":{"@type":"messageVideo","caption":{"text":"clip","entities":[]},"video":{"duration":65,"width":1280,"height":720,"file_name":"a.mp4","mime_type":"video/mp4","minithumbnail":{"width":4,"height":3,"data":"/9g="},"thumbnail":{"format":{"@type":"thumbnailFormatJpeg"},"width":320,"height":180,"file":{"id":41,"size":900}},"video":{"id":40,"size":5000000}}}}"""));
+Check(video.Media is { Kind: MediaKind.Video, FileId: 40, ThumbFileId: 41, Duration: 65, Width: 1280, Size: 5000000 } && video.Text == "clip" && video.AlbumId == 777 && video.Media.Mini is { Length: 2 }, "video message");
+Check(video.Preview == "Видео, clip", "video preview");
+var document = store.ParseMessage(J("""{"id":"31","chat_id":"20","date":1700000000,"content":{"@type":"messageDocument","document":{"file_name":"report.pdf","mime_type":"application/pdf","document":{"id":50,"size":123}}}}"""));
+Check(document.Media is { Kind: MediaKind.Document, FileId: 50, FileName: "report.pdf" } && document.Preview == "report.pdf", "document message");
+var voice = store.ParseMessage(J("""{"id":"32","chat_id":"20","date":1700000000,"content":{"@type":"messageVoiceNote","voice_note":{"duration":7,"mime_type":"audio/ogg","voice":{"id":60,"size":100}}}}"""));
+Check(voice.Media is { Kind: MediaKind.Voice, FileId: 60, Duration: 7 } && voice.Preview == "Голосовое сообщение", "voice message");
+var tgs = store.ParseMessage(J("""{"id":"33","chat_id":"20","date":1700000000,"content":{"@type":"messageSticker","sticker":{"emoji":"🔥","width":512,"height":512,"format":{"@type":"stickerFormatTgs"},"thumbnail":{"width":128,"height":128,"file":{"id":71}},"sticker":{"id":70}}}}"""));
+Check(tgs.Media is { Kind: MediaKind.Sticker, Animated: true, ThumbFileId: 71, FileId: 70 }, "animated sticker uses thumbnail");
+var webp = store.ParseMessage(J("""{"id":"34","chat_id":"20","date":1700000000,"content":{"@type":"messageSticker","sticker":{"emoji":"🔥","format":{"@type":"stickerFormatWebp"},"sticker":{"id":80}}}}"""));
+Check(webp.Media is { Animated: false, ThumbFileId: 80 }, "webp sticker is shown as is");
+var poll = store.ParseMessage(J("""{"id":"35","chat_id":"20","date":1700000000,"content":{"@type":"messagePoll","poll":{"question":{"text":"Q?"},"total_voter_count":2,"options":[{"text":{"text":"A"},"vote_percentage":50,"is_chosen":true},{"text":{"text":"B"},"vote_percentage":50}]}}}"""));
+Check(poll.Media is { Kind: MediaKind.Poll, Title: "Q?" } && poll.Media.Subtitle.Contains("◉ A") && poll.Media.Subtitle.Contains("○ B"), "poll message");
+var place = store.ParseMessage(J("""{"id":"36","chat_id":"20","date":1700000000,"content":{"@type":"messageLocation","location":{"latitude":60.17,"longitude":24.94}}}"""));
+Check(place.Media is { Kind: MediaKind.Location } && Math.Abs(place.Media.Lat - 60.17) < 1e-9, "location message");
+
+// ---- link preview, reactions, service messages ------------------------------------------------------
+var link = store.ParseMessage(J("""{"id":"37","chat_id":"20","date":1700000000,"interaction_info":{"view_count":1500,"reactions":{"reactions":[{"type":{"@type":"reactionTypeEmoji","emoji":"👍"},"total_count":3,"is_chosen":true}]}},"content":{"@type":"messageText","text":{"text":"see https://x.y","entities":[{"offset":4,"length":11,"type":{"@type":"textEntityTypeUrl"}}]},"link_preview":{"url":"https://x.y","site_name":"X","title":"Title","description":{"text":"Desc"},"type":{"@type":"linkPreviewTypeArticle","photo":{"sizes":[{"width":300,"height":200,"photo":{"id":90}}]}}}}}"""));
+Check(link.Link is { Title: "Title", Description: "Desc", PhotoFileId: 90 } && link.EntityList.Count == 1 && link.Views == 1500, "link preview and views");
+Check(link.ReactionList.Count == 1 && link.ReactionList[0] == new ReactionInfo("👍", 3, true), "reactions");
+var joined = store.ParseMessage(J("""{"id":"38","chat_id":"14","date":1700000000,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageChatAddMembers","member_user_ids":["1"]}}"""));
+Check(joined.IsService && joined.Text == "Ivan P присоединился(-ась)", "service message: joined");
+var renamed = store.ParseMessage(J("""{"id":"39","chat_id":"14","date":1700000000,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageChatChangeTitle","title":"New"}}"""));
+Check(renamed.IsService && renamed.Text.Contains("«New»"), "service message: title");
+
+// last message preview of a service message uses the sender name
+store.Apply(J("""{"@type":"updateChatLastMessage","chat_id":"14","last_message":{"id":"400","date":1700001500,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageChatDeletePhoto"}},"positions":[{"list":{"@type":"chatListMain"},"order":"450","is_pinned":false}]}"""));
+Check(store.GetSnapshot(14)!.Preview == "Ivan P удалил(а) фото", "chat list preview of a service message");
+
 // ---- notifications ---------------------------------------------------------------------------
 var notes = NotificationParser.Parse(J("""{"@type":"updateNotificationGroup","notification_group_id":1,"chat_id":"14","added_notifications":[{"id":1,"is_silent":false,"type":{"@type":"notificationTypeNewMessage","message":{"id":"301","chat_id":"14","date":1700001000,"is_outgoing":false,"sender_id":{"@type":"messageSenderUser","user_id":"1"},"content":{"@type":"messageText","text":{"text":"ping"}}}}},{"id":2,"is_silent":true,"type":{"@type":"notificationTypeNewMessage","message":{"id":"302","chat_id":"14","date":1700001001,"is_outgoing":false,"content":{"@type":"messageText","text":{"text":"quiet"}}}}}]}"""), store);
 Check(notes.Count == 1 && notes[0].Title == "Dev chat" && notes[0].Body == "Ivan P: ping", "notification: group message, silent skipped");
 var push = NotificationParser.Parse(J("""{"@type":"updateNotificationGroup","chat_id":"20","added_notifications":[{"id":3,"is_silent":false,"type":{"@type":"notificationTypeNewPushMessage","message_id":"9","sender_name":"Anna","is_outgoing":false,"content":{"@type":"pushMessageContentPhoto","caption":"look"}}}]}"""), store);
-Check(push.Count == 1 && push[0].Body == "[Фото] look", "notification: push photo");
+Check(push.Count == 1 && push[0].Body == "Фото, look", "notification: push photo");
 
 // mark read
 var calls = new List<string>();
@@ -143,6 +203,13 @@ var loaded = AppSettings.Load(tmp);
 Check(!loaded.ShowFolderNames && loaded.HiddenFolders.SequenceEqual(new[] { "folder:5" }) && loaded.SelectedTab == 3, "settings round-trip");
 File.Delete(tmp);
 
+// mute keeps the other notification settings
+store.Apply(J("""{"@type":"updateChatNotificationSettings","chat_id":"20","notification_settings":{"@type":"chatNotificationSettings","use_default_mute_for":true,"mute_for":0,"sound_id":"5"}}"""));
+var muteCalls = new List<JsonObject>();
+await ChatActions.SetMutedAsync(new CapturingRequester(muteCalls), store, 20, true);
+var sent = muteCalls[0]["notification_settings"]!;
+Check(sent["mute_for"]!.GetValue<int>() > 0 && sent["use_default_mute_for"]!.GetValue<bool>() == false && sent["sound_id"]!.ToString() == "5", "mute keeps other settings");
+
 Console.WriteLine(failures == 0 ? "ALL OK" : failures + " FAILED");
 return failures == 0 ? 0 : 1;
 
@@ -153,6 +220,17 @@ sealed class FakeRequester : ITdRequester
     public Task<JsonElement> RequestAsync(JsonObject request, CancellationToken ct = default)
     {
         lock (_calls) _calls.Add(request["@type"] + ":" + request["chat_id"]);
+        return Task.FromResult(JsonDocument.Parse("{}").RootElement.Clone());
+    }
+}
+
+sealed class CapturingRequester : ITdRequester
+{
+    private readonly List<JsonObject> _calls;
+    public CapturingRequester(List<JsonObject> calls) => _calls = calls;
+    public Task<JsonElement> RequestAsync(JsonObject request, CancellationToken ct = default)
+    {
+        _calls.Add((JsonObject)JsonNode.Parse(request.ToJsonString())!);
         return Task.FromResult(JsonDocument.Parse("{}").RootElement.Clone());
     }
 }

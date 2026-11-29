@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private readonly HeaderInfo _header = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private readonly Notifier _notifier = new();
+    private readonly AudioController _audio = new();
 
     private TdSession? _session;
     private AuthState _auth = AuthState.Starting;
@@ -51,6 +52,15 @@ public partial class MainWindow : Window
         };
         MessageList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(MessageList_ScrollChanged));
 
+        RichTextBlock.EntityClicked += OnEntityClicked;
+        Media.FileProgress += OnViewerProgress;
+        _audio.Started += tile =>
+        {
+            if (tile.Kind is MediaKind.Voice or MediaKind.VideoNote && _session is not null)
+                _ = _session.OpenMessageContentAsync(tile.Message.ChatId, tile.MessageId);
+        };
+        MessageInput.AddHandler(DataObject.PastingEvent, new DataObjectPastingEventHandler(MessageInput_Pasting));
+
         Loaded += OnLoaded;
         Activated += (_, _) => SetOnline(true);
         Deactivated += (_, _) => SetOnline(false);
@@ -63,6 +73,7 @@ public partial class MainWindow : Window
         Closing += (_, _) =>
         {
             _settings.Save();
+            _audio.Stop();
             _notifier.Dispose();
             _session?.Dispose();
         };
@@ -216,12 +227,13 @@ public partial class MainWindow : Window
         {
             _folders.Clear();
             foreach (var f in wanted)
-                _folders.Add(new FolderRow(f.Key, f.Name) { ShowName = _settings.ShowFolderNames });
+                _folders.Add(new FolderRow(f.Key, f.Name, f.Icon) { ShowName = _settings.ShowFolderNames });
         }
 
         for (var i = 0; i < _folders.Count; i++)
         {
             _folders[i].Name = wanted[i].Name;
+            _folders[i].Icon = wanted[i].Icon;
             _folders[i].SetBadge(store.Unread(_folders[i].Key, _tab));
         }
 
@@ -363,6 +375,35 @@ public partial class MainWindow : Window
         var item = new MenuItem { Header = header };
         item.Click += (_, _) => action();
         return item;
+    }
+
+    private void ChatList_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_session is null || RowAt<ChatRow>(ChatList, e.OriginalSource) is not { } row) return;
+        var s = row.Snapshot;
+        var td = _session.Client;
+        var menu = new ContextMenu();
+        menu.Items.Add(Item(s.Pinned ? "Открепить" : "Закрепить", () => _ = ChatActions.SetPinnedAsync(td, _list, s.Id, !s.Pinned)));
+        menu.Items.Add(Item(s.Muted ? "Включить звук" : "Без звука", () => _ = ChatActions.SetMutedAsync(td, _session.Store, s.Id, !s.Muted)));
+        menu.Items.Add(Item(s.IsUnread ? "Отметить прочитанным" : "Отметить непрочитанным",
+            () => _ = s.IsUnread ? ChatActions.MarkChatReadAsync(td, s) : ChatActions.SetMarkedUnreadAsync(td, s.Id, true)));
+        menu.Items.Add(Item(_list == ChatListKey.Archive ? "Вернуть из архива" : "В архив",
+            () => _ = ChatActions.SetArchivedAsync(td, s.Id, _list != ChatListKey.Archive)));
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private void HeaderMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _openChatId == 0) return;
+        var s = _session.Store.GetSnapshot(_openChatId);
+        if (s is null) return;
+        var menu = new ContextMenu();
+        menu.Items.Add(Item(s.Muted ? "Включить уведомления" : "Отключить уведомления",
+            () => _ = ChatActions.SetMutedAsync(_session.Client, _session.Store, s.Id, !s.Muted)));
+        menu.Items.Add(Item("Закрыть чат", CloseChat));
+        menu.PlacementTarget = (UIElement)sender;
+        menu.IsOpen = true;
     }
 
     private void SetFolderHidden(ChatListKey key, bool hidden)

@@ -20,6 +20,8 @@ public partial class MainWindow
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         var mods = Keyboard.Modifiers;
 
+        if (ViewerOpen) return HandleViewerKey(key);
+
         // Esc: one step back towards "All chats".
         if (key == Key.Escape && mods == ModifierKeys.None)
             return GoBack();
